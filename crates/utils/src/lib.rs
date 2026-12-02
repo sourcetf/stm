@@ -18,6 +18,7 @@ pub mod http;
 pub mod map;
 pub mod memory;
 pub mod outbound;
+pub mod process_memory;
 pub mod runtime;
 pub mod snowflake;
 pub mod template;

@@ -21,7 +21,9 @@
 //!
 //! 注意：pledge 之后进程只能使用承诺集里的系统调用，越界会被内核直接杀掉。
 //! 默认承诺集刻意给得比较宽（含 exec、proc 等，脚本插件要用），需要收紧时
-//! 用 STALWART_PLEDGE 覆盖并自行验证。
+//! 用 STALWART_PLEDGE 覆盖并自行验证。其中 `ps` 不能省：读自己的 RSS
+//! （`server.memory` 指标）走 sysctl(KERN_PROC_PID)，属于 `ps` 承诺，
+//! 缺了它进程会在第一次采集时被内核杀掉；启动时会直接拒绝这种配置。
 //!
 //! 已知限制（unveil 一旦锁定就不能再放开，这是内核行为）：
 //!   * 默认策略下**读是不受限的**（unveil "/" r）：配置里的路径可以在任意位置，
@@ -70,6 +72,11 @@ use std::fmt;
 /// 读取用户/组信息、fork/exec 脚本插件、伪终端、进程/内存信息）。
 /// 逐一在 OpenBSD 7.9 上验证过：这些名字都被内核接受（`tmppath` 已被移除，
 /// 7.9 上 pledge 会报 EINVAL，不要加）。
+///
+/// `ps` 不是可选的：`server.memory` 这个 gauge 每 5 分钟用
+/// `sysctl(KERN_PROC_PID)` 读一次自己的 RSS（见 `utils::process_memory`），
+/// 而该调用属于 `ps` 承诺。缺了它不是报错而是进程被内核 SIGABRT，
+/// 所以 [`SandboxPaths::apply_pledge`] 会在启动阶段就拒绝不含 `ps` 的自定义集合。
 pub const DEFAULT_PLEDGE: &str =
     "stdio rpath wpath cpath dpath fattr flock inet unix dns getpw id proc exec tty ps vminfo";
 
@@ -461,7 +468,23 @@ impl SandboxPaths {
 
         #[cfg(target_os = "openbsd")]
         {
-            let promises = cstr(self.pledge.as_deref().unwrap_or(DEFAULT_PLEDGE))?;
+            let promise_set = self.pledge.as_deref().unwrap_or(DEFAULT_PLEDGE);
+
+            // `ServerMemory` 这个 gauge 每 5 分钟读一次自己的 RSS，走的是
+            // sysctl(KERN_PROC_PID)，需要 `ps` 承诺。缺了它内核不是返回错误而是
+            // 直接 SIGABRT 整个进程——启动时就拒绝，比跑起来五分钟后被杀好排查。
+            if !promise_set
+                .split_whitespace()
+                .any(|promise| promise == "ps")
+            {
+                return Err(format!(
+                    "pledge set {promise_set:?} is missing \"ps\"; the server reads its own \
+                     RSS via sysctl(KERN_PROC_PID) for the server.memory metric and would be \
+                     killed by the kernel a few minutes after startup"
+                ));
+            }
+
+            let promises = cstr(promise_set)?;
             if unsafe { libc::pledge(promises.as_ptr(), std::ptr::null()) } != 0 {
                 return Err(format!("pledge: {}", std::io::Error::last_os_error()));
             }
@@ -575,6 +598,18 @@ pub fn self_check() -> Result<(), String> {
                  was never unveiled",
                 blocked.display()
             ));
+        }
+
+        // 读自己的 RSS 走 sysctl(KERN_PROC_PID)，要 pledge 的 `ps` 承诺；缺了它
+        // 内核会直接杀掉进程，而不是返回错误。调度器每 5 分钟做一次，所以必须在
+        // 这里就验证承诺集真的够用，不能等到线上跑起来才被杀。
+        if utils::process_memory::process_memory().is_none() {
+            return Err(
+                "cannot read own RSS via sysctl(KERN_PROC_PID) after pledge; the server.memory \
+                 metric would stay at zero and a custom pledge set without \"ps\" would get the \
+                 process killed"
+                    .to_string(),
+            );
         }
 
         // 删不掉自己建的目录：删除需要在 base 上有 c 权限，那是我们刚刚断言

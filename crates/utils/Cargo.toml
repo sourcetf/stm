@@ -33,6 +33,10 @@ memchr = "2.8"
 simdutf8 = "0.1.5"
 libc = "0.2.191"
 
+# OpenBSD 的 process_memory 自己走 sysctl(KERN_PROC_PID)，用不到这个 crate。
+[target.'cfg(not(target_os = "openbsd"))'.dependencies]
+memory-stats = "1.2.0"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
 

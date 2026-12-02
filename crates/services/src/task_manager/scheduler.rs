@@ -456,11 +456,13 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             }
                             // SPDX-SnippetEnd
 
-                            match tokio::task::spawn_blocking(memory_stats::memory_stats).await {
+                            match tokio::task::spawn_blocking(utils::process_memory::process_memory)
+                                .await
+                            {
                                 Ok(Some(stats)) => {
                                     Collector::update_gauge(
                                         MetricType::ServerMemory,
-                                        stats.physical_mem as u64,
+                                        stats.physical_mem,
                                     );
                                 }
                                 Ok(None) => {}
