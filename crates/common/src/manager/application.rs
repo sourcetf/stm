@@ -581,21 +581,26 @@ impl WebApplicationManager {
     }
 
     async fn fetch(&self) -> trc::Result<Vec<u8>> {
-        fetch_resource(
-            &self.url,
-            None,
-            Duration::from_secs(60),
-            MAX_APP_SIZE,
-            false,
-        )
-        .await
-        .map_err(|err| {
-            trc::ResourceEvent::Error
-                .caused_by(trc::location!())
-                .ctx(Key::Url, self.url.clone())
-                .reason(err)
-                .details("Failed to fetch application bundle")
-        })
+        // 早期版本把 `resourceUrl` 存成不带 scheme 的形式（真机实测库里是
+        // `github.com/stalwartlabs/webui/releases/latest/download/webui.zip`）。
+        // reqwest 对相对 URL 直接报 "relative URL without a base"，于是这个
+        // 应用永远下载失败、只能吃上一次缓存的旧包；旧包没有
+        // `oauth-client.json`，前端 CIMD 就 404，登录和实时指标都拿不到 token。
+        // 这里补一个默认 scheme，让老配置也能恢复下载。
+        let url = if self.url.contains("://") {
+            self.url.clone()
+        } else {
+            format!("https://{}", self.url.trim_start_matches('/'))
+        };
+        fetch_resource(&url, None, Duration::from_secs(60), MAX_APP_SIZE, false)
+            .await
+            .map_err(|err| {
+                trc::ResourceEvent::Error
+                    .caused_by(trc::location!())
+                    .ctx(Key::Url, url.clone())
+                    .reason(err)
+                    .details("Failed to fetch application bundle")
+            })
     }
 
     async fn cache(&self, server: &Server, bundle: &[u8]) -> trc::Result<()> {
