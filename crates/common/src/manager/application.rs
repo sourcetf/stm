@@ -515,6 +515,20 @@ impl WebApplicationManager {
                     .details("Bundle unpack task panicked")
             })? {
                 Ok((resources, index, oauth_client, bundle)) => {
+                    // 缓存里解出来的 bundle 缺 `oauth-client.json` 时不能直接用：
+                    // 前端靠它做 CIMD（`<prefix>/oauth-client.json`）拿 client_id，
+                    // 缺了就是 404，登录和实时指标（/api/token/metrics）全部拿不到
+                    // token，页面上所有指标显示 0。旧版 webui.zip 就没有这个文件，
+                    // 而缓存过期时间只在写入时设过、读取路径从不检查（见 cache()），
+                    // 于是旧包会一直沿用。这里把它当作无效缓存，重新下载一次。
+                    if is_cached && oauth_client.is_none() {
+                        trc::event!(
+                            Resource(trc::ResourceEvent::Error),
+                            Url = self.url.clone(),
+                            Details = "Cached application bundle has no oauth-client.json, downloading it again"
+                        );
+                        continue;
+                    }
                     break (resources, index, oauth_client, bundle, is_cached);
                 }
                 Err(err) if is_cached => {
