@@ -293,6 +293,19 @@ printf '{"@type":"Sqlite","path":"%s/var/lib/db.sqlite"}' "$d" > "$d/etc/config.
 run_case "webapp-unpack" "$d" "$d/etc/config.json" "$d/var/lib/db.sqlite"
 say "  (webapp 解压目录只在配置了 unpackDirectory 时才登记，这里验证默认路径不报错)"
 
+# ---------- 6b. 备份目录（DataRetention.backupTarget = FileSystem） ----------
+# 备份任务往本地目录写归档；漏登记的话第一次备份就会因 unveil 拒绝而失败，
+# 而且只有开了备份才会暴露，所以单独跑一遍。
+d="$WORK/backup"; mkdir -p "$d/etc" "$d/var/lib" "$d/backups"
+printf '{"@type":"Sqlite","path":"%s/var/lib/db.sqlite","backupTarget":{"@type":"FileSystem","path":"%s/backups"}}' \
+    "$d" "$d" > "$d/etc/config.json"
+run_case "backup-target" "$d" "$d/etc/config.json" "$d/var/lib/db.sqlite"
+if is_rwc "$d/server.log" "$d/backups"; then
+    ok "backup target directory collected as writable"
+else
+    fail "backup target directory missing from rwc list"
+fi
+
 # ---------- 7. 引导模式（配置文件不存在 → 首次安装向导） ----------
 # 这是最容易被沙箱搞坏的一条路径：没有配置文件时数据存储由向导决定，
 # 沙箱此时应当只登记很有限的路径，并且进程不能崩。

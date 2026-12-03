@@ -468,6 +468,17 @@ async fn collect_sandbox_paths(
         }
     }
 
+    // ---- 备份目标 ----
+    // `backupTarget` 选 FileSystem 时备份会写到本地目录，必须可写；选 S3 时
+    // 走的是凭据文件（由 blob store 的 s3_credentials_file 覆盖）。
+    if let cfg::BackupTarget::FileSystem(target) = bp
+        .setting_infallible::<cfg::DataRetention>()
+        .await
+        .backup_target
+    {
+        sandbox.allow_write(&target.path);
+    }
+
     // ---- 目录（认证）后端 ----
     // LDAP 的 `ldapi://` 走 unix socket，OIDC / SQL 的 secret 可能是
     // `@type: File`（由下面的通用扫描覆盖）；SQL 目录库若是独立 SQLite，
