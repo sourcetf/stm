@@ -23,7 +23,11 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use store::{RegistryStore, registry::bootstrap::Bootstrap};
+use store::{
+    RegistryStore,
+    backup::{RestoreMode, RestoreParams, restore_data_store},
+    registry::bootstrap::Bootstrap,
+};
 use tokio::sync::{Notify, mpsc};
 use utils::{UnwrapFailure, failed, runtime};
 
@@ -56,6 +60,10 @@ Options:
   -i, --import <PATH>              Import store data from a specific path
   -o, --console                    Open the store console
   --sandbox-check                  Verify that the OpenBSD sandbox (unveil/pledge) is enforced
+  -r, --restore-backup <PATH>      Restore the data store from a local backup directory, then exit
+      --backup-name <NAME>         Backup to restore (default: the newest one in the directory)
+      --backup-key-file <PATH>     File holding the base64 key of an encrypted backup
+      --force                      Overwrite an existing database when restoring
   -h, --help                       Print help
   -V, --version                    Print version
 "#
@@ -73,6 +81,10 @@ impl BootManager {
     pub async fn init() -> Self {
         let mut config_path = std::env::var("CONFIG_PATH").ok();
         let mut import_export = StoreOp::None;
+        let mut restore_source: Option<PathBuf> = None;
+        let mut restore_backup_name = None;
+        let mut restore_key_file: Option<PathBuf> = None;
+        let mut restore_mode = RestoreMode::RequireEmpty;
 
         if config_path.is_none() {
             let mut args = std::env::args().skip(1);
@@ -84,6 +96,8 @@ impl BootManager {
             }) {
                 let (key, value) = if let Some((key, value)) = arg.split_once('=') {
                     (key.to_string(), Some(value.trim().to_string()))
+                } else if hashify::set!(arg.as_bytes(), "console", "o", "force") {
+                    (arg, None)
                 } else {
                     (arg, args.next())
                 };
@@ -109,6 +123,18 @@ impl BootManager {
                     ("console" | "o", None) => {
                         import_export = StoreOp::Console;
                     }
+                    ("restore-backup" | "r", Some(value)) => {
+                        restore_source = Some(value.into());
+                    }
+                    ("backup-name", Some(value)) => {
+                        restore_backup_name = Some(value);
+                    }
+                    ("backup-key-file", Some(value)) => {
+                        restore_key_file = Some(value.into());
+                    }
+                    ("force", None) => {
+                        restore_mode = RestoreMode::Overwrite;
+                    }
                     (_, None) => {
                         failed(&format!("Unrecognized command '{key}', try '--help'."));
                     }
@@ -119,10 +145,10 @@ impl BootManager {
             }
 
             if config_path.is_none() {
-                if import_export == StoreOp::None {
+                if import_export == StoreOp::None && restore_source.is_none() {
                     eprintln!("{HELP}");
                 } else {
-                    eprintln!("Missing '--config' argument for import/export.")
+                    eprintln!("Missing '--config' argument for import/export/restore.")
                 }
                 std::process::exit(0);
             }
@@ -156,6 +182,26 @@ impl BootManager {
             };
             Some(absolute.to_string_lossy().into_owned())
         });
+
+        if let (Some(source), Some(config_path)) = (restore_source, config_path.as_ref()) {
+            let params = RestoreParams {
+                source,
+                backup_name: restore_backup_name,
+                key: restore_key_file.map(|path| {
+                    std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                        failed(&format!("Failed to read {}: {err}", path.display()))
+                    })
+                }),
+                mode: restore_mode,
+            };
+            match restore_data_store(PathBuf::from(config_path), params).await {
+                Ok(info) => {
+                    println!("Restored backup {} ({} bytes).", info.name, info.size);
+                    std::process::exit(0);
+                }
+                Err(err) => failed(&format!("Restore failed: {err}")),
+            }
+        }
 
         // Initialize registry
         let registry = RegistryStore::init(
@@ -728,13 +774,16 @@ fn in_memory_shard_paths(
     }
 }
 
-/// FoundationDB 的 `cluster_file` 是本地集群描述文件（只读）。
+/// FoundationDB 的集群描述文件是本地文件（只读）：只有 `cluster` 选
+/// `@type: File` 时才有路径，`Manual` 变体是直接写死的 coordinator 列表。
 fn fdb_cluster_file(
     store: &registry::schema::structs::FoundationDbStore,
     sandbox: &mut SandboxPaths,
 ) {
-    if let Some(file) = &store.cluster_file {
-        sandbox.allow_read(file);
+    if let registry::schema::structs::FoundationDbCluster::File(file) = &store.cluster
+        && let Some(path) = &file.path
+    {
+        sandbox.allow_read(path);
     }
 }
 
