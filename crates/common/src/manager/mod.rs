@@ -19,6 +19,7 @@ pub mod backup;
 pub mod boot;
 pub mod console;
 pub mod defaults;
+pub mod migrate;
 pub mod restore;
 pub mod sandbox;
 pub mod schema;
