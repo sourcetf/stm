@@ -24,13 +24,19 @@ use groupware::{
     calendar::{
         alerts::DefaultAlertsResolver,
         attendee_view::AttendeeViewResolver,
+        participants::AttendeeCount,
+        privacy::EventPrivacy,
         write::{EventCreate, EventWrite, EventWriter, ItipMode},
     },
 };
 use http_proto::HttpResponse;
 use hyper::StatusCode;
+use registry::schema::enums::Permission;
 use trc::AddContext;
-use types::collection::{Collection, SyncCollection};
+use types::{
+    acl::Acl,
+    collection::{Collection, SyncCollection},
+};
 
 pub(crate) trait CalendarUpdateRequestHandler: Sync + Send {
     fn handle_calendar_update_request(
@@ -115,6 +121,8 @@ impl CalendarUpdateRequestHandler for Server {
             .account_info(account_id)
             .await
             .caused_by(trc::location!())?;
+        let max_attendees = self.core.groupware.max_ical_attendees_per_instance;
+        let attendees = ical.max_attendees_per_component();
         let writer = EventWriter {
             server: self,
             access_token,
@@ -128,10 +136,25 @@ impl CalendarUpdateRequestHandler for Server {
                 return Err(DavError::Code(StatusCode::METHOD_NOT_ALLOWED));
             }
 
+            let parent_id = resource
+                .parent_id()
+                .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
             let stored = writer
-                .prepare_update(resource.parent_id().unwrap(), resource.document_id(), &ical)
+                .prepare_update(parent_id, resource.document_id(), &ical)
                 .await?;
             let event = stored.event().caused_by(trc::location!())?;
+            if attendees > max_attendees
+                && attendees
+                    > stored
+                        .content()
+                        .caused_by(trc::location!())?
+                        .inner
+                        .data
+                        .event
+                        .max_attendees_per_component()
+            {
+                return Err(too_many_attendees(max_attendees));
+            }
 
             match self
                 .validate_headers(
@@ -152,7 +175,17 @@ impl CalendarUpdateRequestHandler for Server {
             {
                 Ok(_) => {}
                 Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
-                    if headers.ret == Return::Representation =>
+                    if headers.ret == Return::Representation
+                        && access_token.has_permission(Permission::DavCalGet)
+                        && (access_token.is_member(account_id)
+                            || (EventPrivacy::from_flags(
+                                resource.resource.event_flags().unwrap_or_default(),
+                            ) != EventPrivacy::Secret
+                                && resources.has_access_to_container(
+                                    access_token,
+                                    parent_id,
+                                    Acl::ReadItems,
+                                ))) =>
                 {
                     let content = stored.content().caused_by(trc::location!())?;
                     let body = match self
@@ -195,6 +228,9 @@ impl CalendarUpdateRequestHandler for Server {
                 return Err(DavError::Code(StatusCode::METHOD_NOT_ALLOWED));
             }
 
+            if attendees > max_attendees {
+                return Err(too_many_attendees(max_attendees));
+            }
             let new = writer.prepare_create(parent.document_id(), &ical).await?;
 
             self.validate_headers(
@@ -231,4 +267,14 @@ impl CalendarUpdateRequestHandler for Server {
             Err(DavError::Code(StatusCode::CONFLICT))?
         }
     }
+}
+
+#[cold]
+fn too_many_attendees(max_attendees: usize) -> DavError {
+    DavError::Condition(
+        DavErrorCondition::new(StatusCode::FORBIDDEN, CalCondition::MaxAttendeesPerInstance)
+            .with_details(format!(
+                "An event cannot have more than {max_attendees} attendees per instance."
+            )),
+    )
 }

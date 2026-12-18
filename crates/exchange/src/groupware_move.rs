@@ -25,7 +25,7 @@ use groupware::{
     calendar::{
         CalendarEvent, CalendarEventContent, SupportedComponent,
         alerts::DefaultAlertsResolver,
-        attendee_view::{AttendeeViewResolver, AttendeeViewTarget},
+        attendee_view::{AttendeeView, AttendeeViewResolver, AttendeeViewTarget},
         privacy::EventViewer,
         schedule::{AlarmTasks, EventAlarmScheduler},
         storage::{DirectChangeNotification, NotificationQuota},
@@ -53,6 +53,7 @@ use types::{
     field::{CalendarEventField, ContactField},
     type_state::DataType,
 };
+use utils::map::bitmap::Bitmap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupwareRoute {
@@ -108,11 +109,12 @@ impl GroupwareRoute {
 }
 
 impl Transfer {
-    fn source_acl(self) -> Acl {
-        match self {
-            Transfer::Move => Acl::RemoveItems,
-            Transfer::Copy => Acl::ReadItems,
-        }
+    fn source_allowed(self, grants: Bitmap<Acl>) -> bool {
+        grants.contains(Acl::ReadItems)
+            && match self {
+                Transfer::Move => grants.contains(Acl::RemoveItems),
+                Transfer::Copy => true,
+            }
     }
 
     fn write_op(self) -> WriteOp {
@@ -153,7 +155,7 @@ impl<'x> GroupwareMover<'x> {
             .caused_by(trc::location!())?;
         let (from, to) = route.containers();
         if !access_token.is_member(account_id)
-            && !(resources.has_access_to_container(access_token, from, transfer.source_acl())
+            && !(transfer.source_allowed(resources.container_acl(access_token, from))
                 && resources.has_access_to_container(access_token, to, Acl::AddItems))
         {
             return Ok(None);
@@ -356,6 +358,20 @@ impl<'x> GroupwareMover<'x> {
             .names
             .iter()
             .any(|name| name.parent_id == self.to);
+        if AttendeeView::is_widened_by_refiling(
+            flags,
+            EventViewer::new(is_owner),
+            resources,
+            self.access_token,
+            event.inner.calendar_ids(),
+            event
+                .inner
+                .calendar_ids()
+                .filter(|calendar_id| *calendar_id != self.from)
+                .chain((!filed).then_some(self.to)),
+        ) {
+            return Ok(GroupwareMove::Refused(WriteFailure::Forbidden));
+        }
         if !filed
             && let Err(err) = assert_unique_event_uid(
                 resources,
